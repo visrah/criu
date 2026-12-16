@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <arpa/inet.h>
+#include <sys/un.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/types.h>
@@ -1194,10 +1195,9 @@ static int get_sockaddr_in(struct sockaddr_storage *addr, char *host, unsigned s
 	} else if (inet_pton(AF_INET6, host, &((struct sockaddr_in6 *)addr)->sin6_addr)) {
 		addr->ss_family = AF_INET6;
 	} else {
-		pr_err("Invalid server address \"%s\". "
-		       "The address must be in IPv4 or IPv6 format.\n",
-		       host);
-		return -1;
+		struct sockaddr_un *sun = (struct sockaddr_un *)addr;
+		sun->sun_family = AF_UNIX;
+		strcpy(sun->sun_path, host);
 	}
 
 	if (addr->ss_family == AF_INET6) {
@@ -1220,9 +1220,13 @@ int setup_tcp_server(char *type, char *addr, unsigned short *port)
 		return -1;
 	}
 
-	pr_info("Starting %s server on port %u\n", type, *port);
+	if (saddr.ss_family == AF_UNIX) {
+		pr_info("Starting %s server on socket %s\n", type, addr);
+	} else {
+		pr_info("Starting %s server on port %u\n", type, *port);
+	}
 
-	sk = socket(saddr.ss_family, SOCK_STREAM, IPPROTO_TCP);
+	sk = socket(saddr.ss_family, SOCK_STREAM, IPPROTO_IP);
 
 	if (sk < 0) {
 		pr_perror("Can't init %s server", type);
@@ -1233,6 +1237,10 @@ int setup_tcp_server(char *type, char *addr, unsigned short *port)
 		pr_perror("Unable to set SO_REUSEADDR");
 		goto out;
 	}
+
+    if (saddr.ss_family == AF_UNIX) {
+        slen = sizeof(struct sockaddr_un);
+    }
 
 	if (bind(sk, (struct sockaddr *)&saddr, slen)) {
 		pr_perror("Can't bind %s server", type);
@@ -1245,7 +1253,7 @@ int setup_tcp_server(char *type, char *addr, unsigned short *port)
 	}
 
 	/* Get socket port in case of autobind */
-	if ((*port) == 0) {
+	if (saddr.ss_family != AF_UNIX && (*port) == 0) {
 		if (getsockname(sk, (struct sockaddr *)&saddr, &slen)) {
 			pr_perror("Can't get %s server name", type);
 			goto out;
@@ -1307,8 +1315,8 @@ int run_tcp_server(bool daemon_mode, int *ask, int cfd, int sk)
 		ret = getnameinfo((struct sockaddr *)&caddr, clen, address, sizeof(address), port, sizeof(port),
 				  NI_NUMERICHOST | NI_NUMERICSERV);
 		if (ret) {
-			pr_err("Failed converting address: %s\n", gai_strerror(ret));
-			goto err;
+			pr_err("Failed converting address: %d\n", ret);
+			// goto err;
 		}
 		pr_info("Accepted connection from %s:%s\n", address, port);
 		close(sk);
