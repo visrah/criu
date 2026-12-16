@@ -625,8 +625,11 @@ static int freeze_processes(void)
 			if (state == FROZEN || i++ == nr_attempts || alarm_timeouted())
 				break;
 
-			if (!cgroup_v2)
-				cgroupv1_freezer_kludges(fd, i, &req);
+			/* The kludges count in 100ms steps, keep their timing. */
+			if (!cgroup_v2 && i % 20 == 0) {
+				const struct timespec kreq = { .tv_nsec = 100 * 1000000 };
+				cgroupv1_freezer_kludges(fd, i / 20, &kreq);
+			}
 
 			nanosleep(&req, NULL);
 		}
