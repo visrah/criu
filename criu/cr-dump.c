@@ -378,6 +378,44 @@ static inline rlim_t encode_rlim(rlim_t val)
 	return val == RLIM_INFINITY ? -1 : val;
 }
 
+/*
+ * Reading the limits of a process of another user with prlimit() needs
+ * CAP_SYS_RESOURCE. Fall back to /proc/<pid>/limits, which only needs ptrace
+ * access that criu has on a seized task. Rows are in RLIMIT_* order.
+ */
+static int get_rlimit_from_proc(int pid, int res, struct rlimit64 *lim)
+{
+	char path[64], line[256];
+	int idx = 0, ret = -1;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/%d/limits", pid);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+
+	/* skip the header line */
+	if (!fgets(line, sizeof(line), f))
+		goto out;
+
+	while (fgets(line, sizeof(line), f)) {
+		char cur[32], max[32];
+
+		if (idx++ != res)
+			continue;
+		/* the name column is 25 characters wide */
+		if (strlen(line) <= 26 || sscanf(line + 26, "%31s %31s", cur, max) != 2)
+			break;
+		lim->rlim_cur = strcmp(cur, "unlimited") ? strtoull(cur, NULL, 10) : RLIM_INFINITY;
+		lim->rlim_max = strcmp(max, "unlimited") ? strtoull(max, NULL, 10) : RLIM_INFINITY;
+		ret = 0;
+		break;
+	}
+out:
+	fclose(f);
+	return ret;
+}
+
 static int dump_task_rlimits(int pid, TaskRlimitsEntry *rls)
 {
 	int res;
@@ -385,7 +423,7 @@ static int dump_task_rlimits(int pid, TaskRlimitsEntry *rls)
 	for (res = 0; res < rls->n_rlimits; res++) {
 		struct rlimit64 lim;
 
-		if (syscall(__NR_prlimit64, pid, res, NULL, &lim)) {
+		if (syscall(__NR_prlimit64, pid, res, NULL, &lim) && get_rlimit_from_proc(pid, res, &lim)) {
 			pr_perror("Can't get rlimit %d", res);
 			return -1;
 		}
