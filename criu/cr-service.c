@@ -404,6 +404,12 @@ static int setup_logging_from_req(CriuOpts *req, bool output_changed_by_rpc_conf
 	return 0;
 }
 
+bool file_exists(char *filename)
+{
+	struct stat buffer;
+	return (stat (filename, &buffer) == 0);
+}
+
 static int setup_opts_from_req(int sk, CriuOpts *req)
 {
 	struct ucred ids;
@@ -411,6 +417,7 @@ static int setup_opts_from_req(int sk, CriuOpts *req)
 	socklen_t ids_len = sizeof(struct ucred);
 	char images_dir_path[PATH_MAX] = "";
 	char status_fd[PATH_MAX];
+	char lazy_pages_socket_path[PATH_MAX];
 	bool output_changed_by_rpc_conf = false;
 	bool work_changed_by_rpc_conf = false;
 	bool imgs_changed_by_rpc_conf = false;
@@ -537,6 +544,14 @@ static int setup_opts_from_req(int sk, CriuOpts *req)
 
 	if (req->has_lazy_pages) {
 		opts.lazy_pages = req->lazy_pages;
+	}
+
+	if (resolve_images_dir_path(lazy_pages_socket_path, imgs_changed_by_rpc_conf, req, ids.pid) == 0) {
+		strcat(lazy_pages_socket_path, "/lazy-pages.socket");
+		if (file_exists(lazy_pages_socket_path)) {
+			// always enable lazy-pages if the socket exists
+			opts.lazy_pages = true;
+		}
 	}
 
 	if (req->has_pre_dump_mode) {
