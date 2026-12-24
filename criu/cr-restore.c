@@ -1125,6 +1125,39 @@ static int set_next_pid(void *arg)
 	return 0;
 }
 
+/*
+ * Restore helpers, the decompression workers among them, are plain threads and
+ * take the lowest free ids of the pid namespace, which tasks forked or threads
+ * cloned later by the restore may need. In a new pid namespace move the
+ * allocator above every id of the image. Where that isn't possible, don't
+ * start such threads. Called by the root task before anything else is forked.
+ */
+static int keep_restore_threads_off_image_pids(void)
+{
+	struct pstree_item *item;
+	pid_t max_pid = INIT_PID;
+	int i;
+
+	for_each_pstree_item(item) {
+		max_pid = max(max_pid, vpid(item));
+		for (i = 0; i < item->nr_threads; i++)
+			max_pid = max(max_pid, item->threads[i].ns[0].virt);
+	}
+
+	if (kdat.has_clone3_set_tid && (root_ns_mask & CLONE_NEWPID)) {
+		pid_t next = max_pid + 1;
+
+		return set_next_pid(&next);
+	}
+
+	/* A single task is only joined by its threads after the workers left. */
+	if (!list_empty(&root_item->children)) {
+		pr_info("Restoring without decompression threads, their ids can't be chosen\n");
+		decompression_shared_budget_init(&task_entries->decompression_budget, 1);
+	}
+	return 0;
+}
+
 static inline int fork_with_pid(struct pstree_item *item)
 {
 	struct cr_clone_arg ca;
@@ -1695,6 +1728,9 @@ static int __restore_task_with_children(void *_arg)
 		restore_fdsize(current);
 
 	if (restore_task_mnt_ns(current))
+		goto err;
+
+	if (current->parent == NULL && keep_restore_threads_off_image_pids())
 		goto err;
 
 	if (prepare_mappings(current))
