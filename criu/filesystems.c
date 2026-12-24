@@ -19,6 +19,7 @@
 #include "util.h"
 #include "fs-magic.h"
 #include "tty.h"
+#include "tmpfs-manifest.h"
 
 #include "images/mnt.pb-c.h"
 #include "images/binfmt-misc.pb-c.h"
@@ -449,6 +450,18 @@ static int tmpfs_dump(struct mount_info *pm)
 	if (fd < 0)
 		return MNT_UNREACHABLE;
 
+	/* In a user namespace the owners have to be read from inside of it. */
+	if (!(root_ns_mask & CLONE_NEWUSER)) {
+		img = open_image(CR_FD_TMPFS_DEV, O_DUMP, pm->s_dev);
+		if (!img)
+			goto out;
+		ret = tmpfs_manifest_dump(fd, img_raw_fd(img));
+		close_image(img);
+		if (ret <= 0)
+			goto out;
+		ret = -1;
+	}
+
 	/*
 	 * fd should not be one of standard descriptors, because
 	 * cr_system_userns will override them.
@@ -513,6 +526,12 @@ static int tmpfs_restore(struct mount_info *pm)
 	if (empty_image(img)) {
 		close_image(img);
 		return -1;
+	}
+
+	ret = tmpfs_manifest_restore(img_raw_fd(img), service_mountpoint(pm));
+	if (ret <= 0) {
+		close_image(img);
+		return ret;
 	}
 
 	ret = cr_system(img_raw_fd(img), -1, -1, "tar",
