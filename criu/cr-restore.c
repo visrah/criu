@@ -58,6 +58,7 @@
 #include "namespaces.h"
 #include "asyncd.h"
 #include "compression.h"
+#include "pagemap.h"
 #include "mem.h"
 #include "mount.h"
 #include "fsnotify.h"
@@ -1172,6 +1173,7 @@ static int keep_restore_threads_off_image_pids(void)
 		pr_info("Restoring without worker threads, their ids can't be chosen\n");
 		/* inherited by every task forked from here */
 		opts.decompress_threads = 1;
+		page_read_no_workers = true;
 	}
 	return 0;
 }
@@ -2637,6 +2639,9 @@ int cr_restore_tasks(void)
 		if (cpu_validate_cpuinfo())
 			goto err;
 	}
+
+	/* while /proc and /sys/fs/cgroup are still the host's, every task inherits it */
+	page_read_parallel_threads();
 
 	if (prepare_task_entries() < 0)
 		goto err;

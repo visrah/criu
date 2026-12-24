@@ -1090,7 +1090,7 @@ static int premap_private_vma(struct pstree_item *t, struct vma_area *vma, void 
 		 * can safely mmap them with PROT_NONE because we know
 		 * we will never need to write any bits to them.
 		 */
-		if (vma->e->prot == PROT_NONE && vma_area_is(vma, VMA_AREA_NOT_ACCOUNTABLE)) {
+		if (vma->e->prot == PROT_NONE && vma_area_is(vma, VMA_AREA_NOT_ACCOUNTABLE) && !vma->has_pages) {
 			addr = mmap(*tgt_addr, size, PROT_NONE, vma->e->flags | MAP_FIXED | flag, vma->e->fd,
 				    vma->e->pgoff);
 		} else {
@@ -1243,7 +1243,23 @@ static int task_size_check(pid_t pid, VmaEntry *entry)
 #endif
 }
 
-static int should_premap_vma(struct vma_area *vma, struct list_head *head, struct page_read *pr)
+/*
+ * The restorer reads one page after the other. Big anonymous areas holding
+ * much data are premapped instead, so that the page reader can split them
+ * between threads. Not in a task with children: they would inherit the pages
+ * premapped before the fork until their own restorer runs.
+ */
+static bool worth_parallel_read(struct pstree_item *t, struct vma_area *vma, struct page_read *pr)
+{
+	return vma_area_is(vma, VMA_ANON_PRIVATE) && !(vma->e->flags & MAP_GROWSDOWN) &&
+	       (vma->e->prot & PROT_WRITE) && list_empty(&t->children) &&
+	       vma_area_len(vma) >= PARALLEL_READ_MIN && opts.image_io_mode != IMAGE_IO_DIRECT &&
+	       !opts.auto_dedup && page_read_parallel_threads() > 1 &&
+	       page_read_range_present_bytes(pr, vma->e->start, vma->e->end) >= PARALLEL_READ_MIN;
+}
+
+static int should_premap_vma(struct pstree_item *t, struct vma_area *vma, struct list_head *head,
+			     struct page_read *pr)
 {
 	int needs_premap = 0, has_lz4 = 0;
 	bool exceptional;
@@ -1316,7 +1332,11 @@ static int should_premap_vma(struct vma_area *vma, struct list_head *head, struc
 		return 0;
 	}
 
-	if (vma->pvma == NULL && pr->pieok && !needs_premap && !vma_force_premap(vma, head)) {
+	if (vma->e->prot == PROT_NONE)
+		vma->has_pages = page_read_range_present_bytes(pr, vma->e->start, vma->e->end) > 0;
+
+	if (vma->pvma == NULL && pr->pieok && !needs_premap && !vma_force_premap(vma, head) &&
+	    !worth_parallel_read(t, vma, pr)) {
 		/*
 		 * VMA in question is not shared with anyone. We'll
 		 * restore it with its contents in restorer.
@@ -1380,7 +1400,7 @@ static int plan_priv_vmas(struct pstree_item *t, struct vm_area_list *vmas,
 
 		/* Leave room to map a provider FD as soon as it arrives. */
 		if (!use_provider || !provider_vma_eligible(vma)) {
-			ret = should_premap_vma(vma, &vmas->h, pr);
+			ret = should_premap_vma(t, vma, &vmas->h, pr);
 			if (ret < 0)
 				return -1;
 			if (!ret)
@@ -1440,7 +1460,7 @@ static int premap_priv_vmas(struct pstree_item *t, struct vm_area_list *vmas, vo
 			if (ret != -ENOTSUP)
 				break;
 
-			ret = should_premap_vma(vma, &vmas->h, pr);
+			ret = should_premap_vma(t, vma, &vmas->h, pr);
 			if (ret < 0)
 				break;
 			if (!ret)

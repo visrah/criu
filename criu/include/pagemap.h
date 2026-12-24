@@ -339,4 +339,12 @@ static inline unsigned long pagemap_align_down(const PagemapEntry *pe, unsigned 
 	return nr_pages;
 }
 
+/* set when threads could take the pids of tasks that are not restored yet */
+extern bool page_read_no_workers;
+/* queued plain reads below this aren't split */
+#define PARALLEL_READ_MIN (32UL << 20)
+extern unsigned int page_read_parallel_threads(void);
+struct page_read;
+extern unsigned long page_read_range_present_bytes(struct page_read *pr, unsigned long start, unsigned long end);
+
 #endif /* __CR_PAGE_READ_H__ */

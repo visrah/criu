@@ -54,6 +54,7 @@ struct vma_area {
 			unsigned long *page_bitmap;   /* existent pages */
 			unsigned long premmaped_addr; /* restore only */
 			bool should_premap;
+			bool has_pages;	       /* restore only */
 			bool provider_backed; /* restore only */
 
 			/*

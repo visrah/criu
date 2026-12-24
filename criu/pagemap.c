@@ -2,6 +2,8 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <string.h>
 #include <linux/falloc.h>
 #include <sys/uio.h>
@@ -1771,6 +1773,240 @@ static bool page_read_chain_has_encoded_async(struct page_read *pr)
 	return pr->parent && page_read_chain_has_encoded_async(pr->parent);
 }
 
+bool page_read_no_workers;
+
+/*
+ * Plain page reads copy from the page cache on one CPU, a few hundred
+ * milliseconds per gigabyte. Large queues are split between threads instead.
+ */
+#define PARALLEL_READ_CHUNK   (4UL << 20)
+#define PARALLEL_READ_THREADS 4
+
+struct read_job {
+	off_t off;
+	unsigned int first, nr;
+};
+
+struct read_jobs {
+	int fd;
+	struct iovec *iov;
+	struct read_job *jobs;
+	unsigned int nr_jobs;
+	unsigned int next;
+	int failed;
+};
+
+static void *read_jobs_worker(void *arg)
+{
+	struct read_jobs *r = arg;
+
+	for (;;) {
+		unsigned int i = __atomic_fetch_add(&r->next, 1, __ATOMIC_RELAXED);
+		struct iovec *iov;
+		unsigned int nr;
+		off_t off;
+
+		if (i >= r->nr_jobs || __atomic_load_n(&r->failed, __ATOMIC_RELAXED))
+			return NULL;
+
+		iov = r->iov + r->jobs[i].first;
+		nr = r->jobs[i].nr;
+		off = r->jobs[i].off;
+		while (nr) {
+			ssize_t ret = preadv(r->fd, iov, min_t(unsigned int, nr, IOV_MAX), off);
+
+			if (ret <= 0) {
+				pr_err("Can't read pages at %ju: %s\n", (uintmax_t)off,
+				       ret ? strerror(errno) : "unexpected end of image");
+				__atomic_store_n(&r->failed, 1, __ATOMIC_RELAXED);
+				return NULL;
+			}
+			off += ret;
+			while (nr && (size_t)ret >= iov->iov_len) {
+				ret -= iov->iov_len;
+				iov++;
+				nr--;
+			}
+			if (ret) {
+				iov->iov_base = (char *)iov->iov_base + ret;
+				iov->iov_len -= ret;
+			}
+		}
+	}
+}
+
+static long read_cgroup_number(const char *dir, const char *file, long *second)
+{
+	char path[PATH_MAX], buf[64] = {};
+	long first = -1;
+	int fd;
+
+	snprintf(path, sizeof(path), "%s/%s", dir, file);
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return -1;
+	/* "max" doesn't parse and leaves -1, which is also v1's "no quota" */
+	if (read(fd, buf, sizeof(buf) - 1) > 0 && sscanf(buf, "%ld %ld", &first, second ? second : &first) < 1)
+		first = -1;
+	close(fd);
+	return first;
+}
+
+/* whole CPUs the quota of this cgroup and its parents allows, at most limit */
+static unsigned int cgroup_cpu_limit(unsigned int limit)
+{
+	char line[PATH_MAX], dir[PATH_MAX];
+	FILE *f;
+
+	f = fopen("/proc/self/cgroup", "r");
+	if (!f)
+		return limit;
+
+	while (fgets(line, sizeof(line), f)) {
+		char *controllers = strchr(line, ':'), *cg;
+		const char *root;
+		size_t root_len;
+		bool v2;
+
+		if (!controllers || !(cg = strchr(++controllers, ':')))
+			continue;
+		*cg++ = '\0';
+		cg[strcspn(cg, "\n")] = '\0';
+
+		v2 = !*controllers;
+		if (!v2 && strcmp(controllers, "cpu") && strcmp(controllers, "cpu,cpuacct") &&
+		    strcmp(controllers, "cpuacct,cpu"))
+			continue;
+		root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/cpu";
+		root_len = strlen(root);
+		if (snprintf(dir, sizeof(dir), "%s%s", root, cg) >= sizeof(dir))
+			continue;
+
+		while (strlen(dir) >= root_len) {
+			long quota, period = 0;
+
+			if (v2) {
+				quota = read_cgroup_number(dir, "cpu.max", &period);
+			} else {
+				quota = read_cgroup_number(dir, "cpu.cfs_quota_us", NULL);
+				period = read_cgroup_number(dir, "cpu.cfs_period_us", NULL);
+			}
+			if (quota > 0 && period > 0 && quota / period < limit)
+				limit = quota / period;
+			*strrchr(dir, '/') = '\0';
+		}
+	}
+	fclose(f);
+	return limit;
+}
+
+/*
+ * Threads under a small CPU quota only get throttled, so they are used when
+ * two CPUs or more are really available. Looked up once, before the restore
+ * forks and leaves the host's mounts.
+ */
+unsigned int page_read_parallel_threads(void)
+{
+	static unsigned int threads;
+	cpu_set_t set;
+
+	if (page_read_no_workers)
+		return 1;
+	if (!threads) {
+		threads = 1;
+		if (!sched_getaffinity(0, sizeof(set), &set))
+			threads = cgroup_cpu_limit(min_t(unsigned int, CPU_COUNT(&set), PARALLEL_READ_THREADS));
+		threads = max_t(unsigned int, threads, 1);
+		pr_debug("Page reads may use %u threads\n", threads);
+	}
+	return threads;
+}
+
+/*
+ * Reads and drops every plain entry of the queue when they are worth splitting.
+ * Returns 0 also when it leaves them for the sequential loop.
+ */
+static int read_plain_parallel(struct page_read *pr, int fd)
+{
+	pthread_t threads[PARALLEL_READ_THREADS];
+	struct read_jobs r = { .fd = fd };
+	struct page_read_iov *piov, *n;
+	size_t bytes = 0, max_iov = 0, job_bytes = 0;
+	unsigned int nr_threads, started, i, nr_iov = 0;
+
+	if (pr->use_direct || opts.auto_dedup || fault_injected(FI_PARTIAL_PAGES))
+		return 0;
+
+	list_for_each_entry(piov, &pr->async, l) {
+		if (piov->storage != VMA_IO_UNCOMPRESSED)
+			continue;
+		bytes += piov->end - piov->from;
+		max_iov += piov->nr + (piov->end - piov->from) / PARALLEL_READ_CHUNK + 1;
+	}
+	nr_threads = page_read_parallel_threads();
+	if (bytes < PARALLEL_READ_MIN || nr_threads < 2)
+		return 0;
+
+	r.iov = xmalloc(max_iov * sizeof(*r.iov));
+	r.jobs = xmalloc(max_iov * sizeof(*r.jobs));
+	if (!r.iov || !r.jobs) {
+		xfree(r.iov);
+		xfree(r.jobs);
+		return 0;
+	}
+
+	/* a job is up to a chunk of consecutive image bytes */
+	list_for_each_entry(piov, &pr->async, l) {
+		off_t off = piov->from;
+
+		if (piov->storage != VMA_IO_UNCOMPRESSED)
+			continue;
+		job_bytes = 0;
+		for (i = 0; i < piov->nr; i++) {
+			char *base = piov->to[i].iov_base;
+			size_t left = piov->to[i].iov_len;
+
+			while (left) {
+				size_t len;
+
+				if (!job_bytes || job_bytes == PARALLEL_READ_CHUNK) {
+					r.jobs[r.nr_jobs++] = (struct read_job){ off, nr_iov, 0 };
+					job_bytes = 0;
+				}
+				len = min_t(size_t, left, PARALLEL_READ_CHUNK - job_bytes);
+				r.iov[nr_iov++] = (struct iovec){ base, len };
+				r.jobs[r.nr_jobs - 1].nr++;
+				job_bytes += len;
+				base += len;
+				left -= len;
+				off += len;
+			}
+		}
+	}
+
+	pr_debug("Reading %zu bytes with %u threads\n", bytes, nr_threads);
+	for (started = 0; started < nr_threads - 1; started++) {
+		if (pthread_create(&threads[started], NULL, read_jobs_worker, &r))
+			break;
+	}
+	read_jobs_worker(&r);
+	for (i = 0; i < started; i++)
+		pthread_join(threads[i], NULL);
+	xfree(r.iov);
+	xfree(r.jobs);
+	if (r.failed)
+		return -1;
+
+	list_for_each_entry_safe(piov, n, &pr->async, l) {
+		if (piov->storage != VMA_IO_UNCOMPRESSED)
+			continue;
+		list_del(&piov->l);
+		xfree(piov->to);
+		xfree(piov);
+	}
+	return 0;
+}
+
 /*
  * Drain one page-reader chain in image order. Each queue element has one of
  * four storage kinds: zero and packed raw bypass LZ4, ordinary entries use
@@ -1815,6 +2051,9 @@ static int process_async_reads_ctx(struct page_read *pr,
 				pr_debug("posix_fadvise(WILLNEED) failed for async range\n");
 		}
 	}
+
+	if (read_plain_parallel(pr, fd))
+		goto err;
 
 	/* Consume and free each request only after its destination is complete. */
 	list_for_each_entry_safe(piov, n, &pr->async, l) {
@@ -2442,6 +2681,40 @@ int page_read_range_needs_premap(struct page_read *pr, unsigned long start,
 				  unsigned long end)
 {
 	return page_read_range_needs_decode(pr, start, end, true);
+}
+
+/* bytes of the range that are stored in this image, walking the parents too */
+unsigned long page_read_range_present_bytes(struct page_read *pr, unsigned long start, unsigned long end)
+{
+	unsigned long bytes = 0;
+	int left = 0, right, i;
+
+	if (!pr || start >= end)
+		return 0;
+
+	right = pr->nr_pmes;
+	while (left < right) {
+		int middle = left + (right - left) / 2;
+		PagemapEntry *pe = pr->pmes[middle];
+
+		if ((unsigned long)decode_pointer(pe->vaddr) + pagemap_len(pe) <= start)
+			left = middle + 1;
+		else
+			right = middle;
+	}
+
+	for (i = left; i < pr->nr_pmes; i++) {
+		PagemapEntry *pe = pr->pmes[i];
+		unsigned long pe_start = (unsigned long)decode_pointer(pe->vaddr);
+		unsigned long pe_end = pe_start + pagemap_len(pe);
+
+		if (pe_start >= end)
+			break;
+		if (pagemap_present(pe) || pagemap_in_parent(pe))
+			bytes += min(pe_end, end) - max(pe_start, start);
+	}
+
+	return bytes;
 }
 
 int page_read_range_has_parent(struct page_read *pr, unsigned long start,
