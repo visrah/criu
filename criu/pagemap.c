@@ -7,6 +7,8 @@
 #include <string.h>
 #include <linux/falloc.h>
 #include <sys/uio.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
 #include <limits.h>
 
 #include "types.h"
@@ -2681,6 +2683,48 @@ int page_read_range_needs_premap(struct page_read *pr, unsigned long start,
 				  unsigned long end)
 {
 	return page_read_range_needs_decode(pr, start, end, true);
+}
+
+/*
+ * Tells if the pages image is in the page cache. Reading from disk, the
+ * restorer's way is faster: it lets the readahead run while the rest of the
+ * restore goes on, a premapped area is waited for.
+ */
+bool page_read_image_cached(struct page_read *pr)
+{
+	static ino_t last_ino;
+	static bool last_cached;
+	unsigned char *vec = NULL;
+	size_t pages, resident = 0, i;
+	struct stat st;
+	void *map;
+	int fd;
+
+	if (!pr || !pr->pi)
+		return false;
+	fd = img_raw_fd(pr->pi);
+	if (fd < 0 || fstat(fd, &st) || !st.st_size)
+		return false;
+	if (st.st_ino == last_ino)
+		return last_cached;
+
+	pages = DIV_ROUND_UP(st.st_size, PAGE_SIZE);
+	map = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED)
+		return false;
+	vec = xmalloc(pages);
+	if (vec && !mincore(map, st.st_size, vec)) {
+		for (i = 0; i < pages; i++)
+			resident += vec[i] & 1;
+		last_cached = resident >= pages - pages / 10;
+		last_ino = st.st_ino;
+	} else {
+		last_cached = false;
+	}
+	pr_debug("Pages image has %zu of %zu pages cached\n", resident, pages);
+	xfree(vec);
+	munmap(map, st.st_size);
+	return last_cached;
 }
 
 /* bytes of the range that are stored in this image, walking the parents too */

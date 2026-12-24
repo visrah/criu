@@ -345,6 +345,7 @@ extern bool page_read_no_workers;
 #define PARALLEL_READ_MIN (32UL << 20)
 extern unsigned int page_read_parallel_threads(void);
 struct page_read;
+extern bool page_read_image_cached(struct page_read *pr);
 extern unsigned long page_read_range_present_bytes(struct page_read *pr, unsigned long start, unsigned long end);
 
 #endif /* __CR_PAGE_READ_H__ */
