@@ -1125,6 +1125,23 @@ static int set_next_pid(void *arg)
 	return 0;
 }
 
+/* room above the image's ids for the workers of all tasks, before wrapping */
+#define PID_HEADROOM 4096
+
+static pid_t restore_pid_max(void)
+{
+	char buf[32] = {};
+	int fd;
+
+	fd = open_proc(PROC_GEN, "sys/kernel/pid_max");
+	if (fd < 0)
+		return 0;
+	if (read(fd, buf, sizeof(buf) - 1) < 0)
+		pr_perror("Can't read pid_max");
+	close(fd);
+	return atoi(buf);
+}
+
 /*
  * Restore helpers, the decompression workers among them, are plain threads and
  * take the lowest free ids of the pid namespace, which tasks forked or threads
@@ -1144,7 +1161,7 @@ static int keep_restore_threads_off_image_pids(void)
 			max_pid = max(max_pid, item->threads[i].ns[0].virt);
 	}
 
-	if (kdat.has_clone3_set_tid && (root_ns_mask & CLONE_NEWPID)) {
+	if (kdat.has_clone3_set_tid && (root_ns_mask & CLONE_NEWPID) && max_pid < restore_pid_max() - PID_HEADROOM) {
 		pid_t next = max_pid + 1;
 
 		return set_next_pid(&next);
@@ -1152,8 +1169,9 @@ static int keep_restore_threads_off_image_pids(void)
 
 	/* A single task is only joined by its threads after the workers left. */
 	if (!list_empty(&root_item->children)) {
-		pr_info("Restoring without decompression threads, their ids can't be chosen\n");
-		decompression_shared_budget_init(&task_entries->decompression_budget, 1);
+		pr_info("Restoring without worker threads, their ids can't be chosen\n");
+		/* inherited by every task forked from here */
+		opts.decompress_threads = 1;
 	}
 	return 0;
 }

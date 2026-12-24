@@ -238,6 +238,9 @@ static int collect_entry(struct manifest *m, int dfd, const char *name, const ch
 		link[r] = '\0';
 		linkname = link;
 	} else if (type == '0') {
+		/* tar keeps the holes of a sparse file */
+		if ((off_t)st.st_blocks * 512 < st.st_size)
+			return 1;
 		m->data += st.st_size;
 		if (m->data > TMPFS_MAX_DATA)
 			return 1;
@@ -247,6 +250,9 @@ static int collect_entry(struct manifest *m, int dfd, const char *name, const ch
 	/* the names tar gives to the entries of "tar --create ." */
 	snprintf(tarname, sizeof(tarname), "./%s%s", strcmp(path, ".") ? path : "",
 		 type == '5' && strcmp(path, ".") ? "/" : "");
+
+	if (strlen(tarname) >= PATH_MAX - 1)
+		return 1;
 
 	snprintf(mtime, sizeof(mtime), "%lld.%09ld", (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
 	plen = pax_record(pax, sizeof(pax), "mtime", mtime);
@@ -406,8 +412,11 @@ int tmpfs_manifest_dump(int dfd, int img_fd)
 	if (!ret)
 		ret = collect_dir(&m, dfd, "");
 	/* two empty blocks end the archive, which fills whole records */
-	if (!ret)
-		ret = manifest_add(&m, NULL, round_up(m.len + 2 * TAR_BLOCK, TAR_RECORD) - m.len);
+	if (!ret) {
+		size_t end = m.len + 2 * TAR_BLOCK;
+
+		ret = manifest_add(&m, NULL, (end + TAR_RECORD - 1) / TAR_RECORD * TAR_RECORD - m.len);
+	}
 	if (!ret)
 		ret = write_stored_gzip(&m, img_fd);
 	xfree(m.buf);
