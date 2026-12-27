@@ -1244,18 +1244,61 @@ static int task_size_check(pid_t pid, VmaEntry *entry)
 }
 
 /*
+ * A child's state is only set once it is forked, which is after its parent
+ * mapped its memory, so read it from the image.
+ */
+static bool is_zombie(struct pstree_item *t)
+{
+	struct cr_img *img;
+	CoreEntry *core;
+	bool zombie = false;
+
+	img = open_image(CR_FD_CORE, O_RSTR, vpid(t));
+	if (!img)
+		return false;
+	if (pb_read_one(img, &core, PB_CORE) > 0) {
+		zombie = core->tc->task_state == TASK_DEAD;
+		core_entry__free_unpacked(core, NULL);
+	}
+	close_image(img);
+
+	return zombie;
+}
+
+/*
+ * Zombies, and the helpers which only fork them, have no memory of their own
+ * and exit at once. A single unreaped child must not make a whole restore
+ * single threaded.
+ */
+static bool has_live_children(struct pstree_item *t)
+{
+	struct pstree_item *child;
+
+	list_for_each_entry(child, &t->children, sibling) {
+		if (child->pid->state != TASK_HELPER && !is_zombie(child))
+			return true;
+		/* a helper can be the parent of a task which does run */
+		if (has_live_children(child))
+			return true;
+	}
+
+	return false;
+}
+
+/*
  * The restorer reads one page after the other. Big anonymous areas holding
  * much data are premapped instead, so that the page reader can split them
- * between threads, if the image is cached. Not in a task with children: they would inherit the pages
- * premapped before the fork until their own restorer runs.
+ * between threads, if the image is cached. Not in a task with running
+ * children: they would inherit the pages premapped before the fork until
+ * their own restorer runs.
  */
 static bool worth_parallel_read(struct pstree_item *t, struct vma_area *vma, struct page_read *pr)
 {
 	return vma_area_is(vma, VMA_ANON_PRIVATE) && !(vma->e->flags & MAP_GROWSDOWN) &&
-	       (vma->e->prot & PROT_WRITE) && list_empty(&t->children) &&
-	       vma_area_len(vma) >= PARALLEL_READ_MIN && opts.image_io_mode != IMAGE_IO_DIRECT &&
+	       (vma->e->prot & PROT_WRITE) && !has_live_children(t) &&
+	       vma_area_len(vma) >= PARALLEL_VMA_MIN && opts.image_io_mode != IMAGE_IO_DIRECT &&
 	       !opts.auto_dedup && page_read_parallel_threads() > 1 && page_read_image_cached(pr) &&
-	       page_read_range_present_bytes(pr, vma->e->start, vma->e->end) >= PARALLEL_READ_MIN;
+	       page_read_range_present_bytes(pr, vma->e->start, vma->e->end) >= PARALLEL_VMA_MIN;
 }
 
 static int should_premap_vma(struct pstree_item *t, struct vma_area *vma, struct list_head *head,
