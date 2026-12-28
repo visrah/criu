@@ -1257,7 +1257,7 @@ static bool is_zombie(struct pstree_item *t)
 	if (!img)
 		return false;
 	if (pb_read_one(img, &core, PB_CORE) > 0) {
-		zombie = core->tc->task_state == TASK_DEAD;
+		zombie = core->tc && core->tc->task_state == TASK_DEAD;
 		core_entry__free_unpacked(core, NULL);
 	}
 	close_image(img);
@@ -1295,10 +1295,11 @@ static bool has_live_children(struct pstree_item *t)
 static bool worth_parallel_read(struct pstree_item *t, struct vma_area *vma, struct page_read *pr)
 {
 	return vma_area_is(vma, VMA_ANON_PRIVATE) && !(vma->e->flags & MAP_GROWSDOWN) &&
-	       (vma->e->prot & PROT_WRITE) && !has_live_children(t) &&
-	       vma_area_len(vma) >= PARALLEL_VMA_MIN && opts.image_io_mode != IMAGE_IO_DIRECT &&
-	       !opts.auto_dedup && page_read_parallel_threads() > 1 &&
-	       page_read_range_present_bytes(pr, vma->e->start, vma->e->end) >= PARALLEL_VMA_MIN;
+	       (vma->e->prot & PROT_WRITE) && vma_area_len(vma) >= PARALLEL_VMA_MIN &&
+	       opts.image_io_mode != IMAGE_IO_DIRECT && !opts.auto_dedup && page_read_parallel_threads() > 1 &&
+	       page_read_range_present_bytes(pr, vma->e->start, vma->e->end) >= PARALLEL_VMA_MIN &&
+	       /* last: it reads the children's images */
+	       !has_live_children(t);
 }
 
 static int should_premap_vma(struct pstree_item *t, struct vma_area *vma, struct list_head *head,
