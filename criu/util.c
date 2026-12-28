@@ -1197,6 +1197,10 @@ static int get_sockaddr_in(struct sockaddr_storage *addr, char *host, unsigned s
 	} else {
 		struct sockaddr_un *sun = (struct sockaddr_un *)addr;
 		sun->sun_family = AF_UNIX;
+		if (strlen(host) >= sizeof(sun->sun_path)) {
+			pr_err("Unix socket path is too long: %s\n", host);
+			return -1;
+		}
 		strcpy(sun->sun_path, host);
 	}
 

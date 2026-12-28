@@ -1296,7 +1296,7 @@ static bool worth_parallel_read(struct pstree_item *t, struct vma_area *vma, str
 {
 	return vma_area_is(vma, VMA_ANON_PRIVATE) && !(vma->e->flags & MAP_GROWSDOWN) &&
 	       (vma->e->prot & PROT_WRITE) && vma_area_len(vma) >= PARALLEL_VMA_MIN &&
-	       opts.image_io_mode != IMAGE_IO_DIRECT && !opts.auto_dedup && page_read_parallel_threads() > 1 &&
+	       opts.image_io_mode != IMAGE_IO_DIRECT && !opts.auto_dedup && !opts.lazy_pages && page_read_parallel_threads() > 1 &&
 	       page_read_range_present_bytes(pr, vma->e->start, vma->e->end) >= PARALLEL_VMA_MIN &&
 	       /* last: it reads the children's images */
 	       !has_live_children(t);
