@@ -1288,7 +1288,7 @@ static bool has_live_children(struct pstree_item *t)
 /*
  * The restorer reads one page after the other. Big anonymous areas holding
  * much data are premapped instead, so that the page reader can split them
- * between threads, if the image is cached. Not in a task with running
+ * between threads. Not in a task with running
  * children: they would inherit the pages premapped before the fork until
  * their own restorer runs.
  */
@@ -1297,7 +1297,7 @@ static bool worth_parallel_read(struct pstree_item *t, struct vma_area *vma, str
 	return vma_area_is(vma, VMA_ANON_PRIVATE) && !(vma->e->flags & MAP_GROWSDOWN) &&
 	       (vma->e->prot & PROT_WRITE) && !has_live_children(t) &&
 	       vma_area_len(vma) >= PARALLEL_VMA_MIN && opts.image_io_mode != IMAGE_IO_DIRECT &&
-	       !opts.auto_dedup && page_read_parallel_threads() > 1 && page_read_image_cached(pr) &&
+	       !opts.auto_dedup && page_read_parallel_threads() > 1 &&
 	       page_read_range_present_bytes(pr, vma->e->start, vma->e->end) >= PARALLEL_VMA_MIN;
 }
 
