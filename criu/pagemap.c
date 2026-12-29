@@ -1780,7 +1780,7 @@ bool page_read_no_workers;
  * milliseconds per gigabyte. Large queues are split between threads instead.
  */
 #define PARALLEL_READ_CHUNK   (4UL << 20)
-#define PARALLEL_READ_THREADS 4
+#define PARALLEL_READ_THREADS 6
 
 struct read_job {
 	off_t off;
