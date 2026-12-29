@@ -451,18 +451,50 @@ struct entry {
 	size_t size;
 };
 
-static int create_entry(int dfd, const struct entry *e)
+/*
+ * Open the directory which holds @path without following any symlink, so an
+ * entry can not lead outside of @dfd. @name is set to the last component.
+ */
+static int open_parent(int dfd, const char *path, const char **name)
+{
+	int fd = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
+	const char *slash;
+
+	while (fd >= 0 && (slash = strchr(path, '/'))) {
+		char dir[NAME_MAX + 1];
+		int next = -1;
+
+		if (snprintf(dir, sizeof(dir), "%.*s", (int)(slash - path), path) < sizeof(dir))
+			next = openat(fd, dir, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		close(fd);
+		fd = next;
+		path = slash + 1;
+	}
+	if (fd < 0)
+		pr_perror("Can't open the directory of %s", path);
+	*name = path;
+	return fd;
+}
+
+static int create_entry_at(int dfd, const char *path, const struct entry *e)
 {
 	struct timespec times[2] = { { .tv_nsec = UTIME_OMIT }, e->mtime };
-	const char *path = e->path;
 	int ret = 0, fd;
 
 	if (!strcmp(path, ".")) {
 		/* the mount point itself exists already */
 	} else if (S_ISDIR(e->mode)) {
 		ret = mkdirat(dfd, path, 0700);
-		if (ret && errno == EEXIST)
-			ret = 0;
+		if (ret && errno == EEXIST) {
+			struct stat st;
+
+			/* fchmodat() below would follow a symlink */
+			ret = fstatat(dfd, path, &st, AT_SYMLINK_NOFOLLOW);
+			if (!ret && !S_ISDIR(st.st_mode)) {
+				errno = ENOTDIR;
+				ret = -1;
+			}
+		}
 	} else {
 		if (unlinkat(dfd, path, 0) && errno != ENOENT) {
 			pr_perror("Can't replace %s", path);
@@ -496,6 +528,35 @@ static int create_entry(int dfd, const struct entry *e)
 		return -1;
 	}
 	return 0;
+}
+
+static int create_entry(int dfd, const struct entry *e)
+{
+	const char *name;
+	int fd, ret;
+
+	fd = open_parent(dfd, e->path, &name);
+	if (fd < 0)
+		return -1;
+	ret = create_entry_at(fd, name, e);
+	close(fd);
+	return ret;
+}
+
+static int set_dir_time(int dfd, const struct entry *e)
+{
+	struct timespec times[2] = { { .tv_nsec = UTIME_OMIT }, e->mtime };
+	const char *name;
+	int fd, ret;
+
+	fd = open_parent(dfd, e->path, &name);
+	if (fd < 0)
+		return -1;
+	ret = utimensat(fd, name, times, AT_SYMLINK_NOFOLLOW);
+	if (ret)
+		pr_perror("Can't set the time of %s", e->path);
+	close(fd);
+	return ret;
 }
 
 static unsigned long long tar_number(const char *field, size_t len)
@@ -629,13 +690,8 @@ static int apply_archive(int dfd, const char *buf, size_t len, bool dir_times)
 		if (!dir_times) {
 			if (create_entry(dfd, e))
 				goto out;
-		} else if (S_ISDIR(e->mode)) {
-			struct timespec times[2] = { { .tv_nsec = UTIME_OMIT }, e->mtime };
-
-			if (utimensat(dfd, e->path, times, AT_SYMLINK_NOFOLLOW)) {
-				pr_perror("Can't set the time of %s", e->path);
-				goto out;
-			}
+		} else if (S_ISDIR(e->mode) && set_dir_time(dfd, e)) {
+			goto out;
 		}
 		e->link[0] = '\0';
 	}
