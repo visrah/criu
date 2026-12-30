@@ -602,13 +602,13 @@ static int parse_special_maps(struct special_mapping *vmas, size_t nr)
 
 	while (fgets(buf, sizeof(buf), maps)) {
 		unsigned long start, end;
-		int r, tail;
+		int r, tail = -1;
 		size_t i;
 
 		r = sscanf(buf, "%lx-%lx %*s %*s %*s %*s %n\n", &start, &end, &tail);
-		if (r != 2) {
+		if (r != 2 || tail < 0) {
 			fclose(maps);
-			pr_err("Bad maps format %d.%d (%s)\n", r, tail, buf + tail);
+			pr_err("Bad maps format: %s\n", buf);
 			return -1;
 		}
 
@@ -856,12 +856,12 @@ static unsigned long get_ring_len(unsigned long addr)
 
 	while (fgets(buf, sizeof(buf), maps)) {
 		unsigned long start, end;
-		int r, tail;
+		int r, tail = -1;
 
 		r = sscanf(buf, "%lx-%lx %*s %*s %*s %*s %n\n", &start, &end, &tail);
-		if (r != 2) {
+		if (r != 2 || tail < 0) {
 			fclose(maps);
-			pr_err("Bad maps format %d.%d (%s)\n", r, tail, buf + tail);
+			pr_err("Bad maps format: %s\n", buf);
 			return 0;
 		}
 
@@ -1429,6 +1429,7 @@ static long get_file_dev_and_inode(void *addr, struct staty *stx)
 {
 	char buf[4096];
 	FILE *mapf;
+	int exit_code = -1;
 
 	mapf = fopen("/proc/self/maps", "r");
 	if (mapf == NULL) {
@@ -1444,18 +1445,21 @@ static long get_file_dev_and_inode(void *addr, struct staty *stx)
 		if (sscanf(buf, "%lx-%lx %*s %*s %x:%x %llu",
 			   &start, &end, &maj, &min, &ino) != 5) {
 			pr_perror("Unable to parse: %s", buf);
-			return -1;
+			goto out;
 		}
 		if (start == (unsigned long)addr) {
 			stx->stx_dev_major = maj;
 			stx->stx_dev_minor = min;
 			stx->stx_ino = ino;
-			return 0;
+			exit_code = 0;
+			goto out;
 		}
 	}
 
 	pr_err("Unable to find the mapping\n");
-	return -1;
+out:
+	fclose(mapf);
+	return exit_code;
 }
 
 static int ovl_mount(void)

@@ -1420,6 +1420,11 @@ static int parse_mnt_flags(char *opt, unsigned *flags)
 			"relatime",
 			MS_RELATIME,
 		},
+		{
+			/* Unknown options are skipped here, which silently dropped this one. */
+			"nosymfollow",
+			CRIU_MS_NOSYMFOLLOW,
+		},
 		{},
 	};
 
@@ -2115,6 +2120,20 @@ static int parse_fdinfo_pid_s(int pid, int fd, int type, void *arg)
 				goto parse_err;
 
 			entry_met = true;
+			continue;
+		}
+		if (fdinfo_field(str, "eventfd-semaphore")) {
+			EventfdFileEntry *efd = arg;
+			int semaphore;
+
+			if (type != FD_TYPES__EVENTFD)
+				goto parse_err;
+			ret = sscanf(str, "eventfd-semaphore: %d", &semaphore);
+			if (ret != 1)
+				goto parse_err;
+
+			efd->has_semaphore = true;
+			efd->semaphore = semaphore;
 			continue;
 		}
 		if (fdinfo_field(str, "clockid")) {

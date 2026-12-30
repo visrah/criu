@@ -14,6 +14,9 @@ TST_NOFILE	:=				\
 		pid00				\
 		caps00				\
 		caps01				\
+		caps_ambient_locked		\
+		caps_ambient_no_raise		\
+		caps_ambient_reduced		\
 		wait00				\
 		zombie00			\
 		zombie01			\
@@ -28,6 +31,7 @@ TST_NOFILE	:=				\
 		sse00				\
 		sse20				\
 		mprotect00			\
+		mce_kill			\
 		personality00			\
 		timers				\
 		timers01			\
@@ -68,6 +72,7 @@ TST_NOFILE	:=				\
 		ptrace_sig			\
 		pidfd_self			\
 		pidfd_of_thread			\
+		sk-tcp-mmap			\
 		pidfd_dead			\
 		pidfd_diffdead			\
 		pidfd_child			\
@@ -163,6 +168,7 @@ TST_NOFILE	:=				\
 		sk-unix-unconn-seqpacket	\
 		ipc_namespace			\
 		selfexe00			\
+		selfexe_opath			\
 		sem				\
 		maps01				\
 		maps02				\
@@ -179,6 +185,7 @@ TST_NOFILE	:=				\
 		file_cloexec			\
 		proc-self			\
 		eventfs00			\
+		eventfs01			\
 		epoll				\
 		epoll01				\
 		signalfd00			\
@@ -265,6 +272,7 @@ TST_NOFILE	:=				\
 		loginuid			\
 		cgroupns			\
 		cgroupns_ignore			\
+		cgroupns_threads		\
 		helper_zombie_child		\
 		clone_fs			\
 		macvlan			\
@@ -393,6 +401,7 @@ TST_FILE	=				\
 		unlink_mmap00			\
 		unlink_mmap01			\
 		unlink_mmap02			\
+		unlink_mmap03			\
 		file_shared			\
 		file_append			\
 		cow01				\
@@ -449,6 +458,8 @@ TST_DIR		=				\
 		tempfs_ro			\
 		tempfs_ro02			\
 		tempfs_subns			\
+		ramfs				\
+		ramfs_ro			\
 		mnt_ro_bind			\
 		mount_paths			\
 		bind-mount			\
@@ -668,6 +679,7 @@ socket_aio:		LDLIBS += -lrt -pthread
 uptime_grow:		LDLIBS += -lrt -pthread
 unlink_largefile:	CFLAGS += -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE
 inotify_system_nodel:	CFLAGS += -DNO_DEL
+unlink_mmap03:		CFLAGS += -DZDTM_UNLINK_MMAP_TASKS
 pthread00:		LDLIBS += -pthread
 pthread00-pac:		CFLAGS += ${PAC_CFLAGS}
 pthread00-pac:		LDLIBS += -pthread
@@ -684,6 +696,7 @@ seccomp_filter_tsync:	LDLIBS += -pthread
 seccomp_filter_threads:	LDLIBS += -pthread
 timerslack_ns:		LDLIBS += -pthread
 personality00:		LDLIBS += -pthread
+mce_kill:		LDLIBS += -pthread
 shm:			CFLAGS += -DNEW_IPC_NS
 msgque:			CFLAGS += -DNEW_IPC_NS
 sem:			CFLAGS += -DNEW_IPC_NS
@@ -796,6 +809,7 @@ thread_different_uid_gid:	LDLIBS += -pthread -lcap
 
 cgroup_threads:		LDFLAGS += -pthread
 cgroup_criu_set:	LDFLAGS += -pthread
+cgroupns_threads:	LDFLAGS += -pthread
 
 bpf_hash:		LDLIBS += -lbpf
 bpf_array:		LDLIBS += -lbpf

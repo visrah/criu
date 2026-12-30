@@ -433,10 +433,20 @@ struct socket_desc *lookup_socket_ino(unsigned int ino, int family)
 	pr_debug("Searching for socket %#x family %d\n", ino, family);
 
 	for (sd = sockets[ino % SK_HASH_SIZE]; sd; sd = sd->next) {
-		if (sd->ino == ino) {
-			BUG_ON(sd->family != family);
-			return sd;
+		if (sd->ino != ino)
+			continue;
+
+		/*
+		 * The family is not always derived from the socket
+		 * itself. E.g. socket VMAs are assumed to belong to
+		 * packet sockets, but TCP sockets can be mmap-ed too
+		 * (tcp_mmap() for TCP zero-copy receive).
+		 */
+		if (sd->family != family) {
+			pr_err("Socket %#x has family %d, but %d is expected\n", ino, sd->family, family);
+			return ERR_PTR(-EINVAL);
 		}
+		return sd;
 	}
 
 	return NULL;
@@ -597,6 +607,10 @@ int restore_socket_opts(int sk, SkOptsEntry *soe)
 		pr_debug("\tset keepalive for socket\n");
 		ret |= restore_opt(sk, SOL_SOCKET, SO_KEEPALIVE, &val);
 	}
+	if (soe->has_so_timestamp && soe->so_timestamp) {
+		pr_debug("\tset timestamp for socket\n");
+		ret |= restore_opt(sk, SOL_SOCKET, SO_TIMESTAMP, &val);
+	}
 
 	/*
 	 * Restoring TCP socket options in SkOptsEntry is
@@ -713,6 +727,10 @@ int dump_socket_opts(int sk, int family, SkOptsEntry *soe)
 	ret |= dump_opt(sk, SOL_SOCKET, SO_KEEPALIVE, &val);
 	soe->has_so_keepalive = true;
 	soe->so_keepalive = val ? true : false;
+
+	ret |= dump_opt(sk, SOL_SOCKET, SO_TIMESTAMP, &val);
+	soe->has_so_timestamp = true;
+	soe->so_timestamp = val ? true : false;
 
 	ret |= dump_opt(sk, SOL_SOCKET, SO_OOBINLINE, &val);
 	soe->has_so_oobinline = true;

@@ -480,6 +480,7 @@ static int dump_pid_misc(pid_t pid, TaskCoreEntry *tc)
 static int dump_filemap(struct vma_area *vma_area, int fd)
 {
 	struct fd_parms p = FD_PARMS_INIT;
+	struct fd_link aufs_link;
 	VmaEntry *vma = vma_area->e;
 	int ret = 0;
 	u32 id;
@@ -497,8 +498,6 @@ static int dump_filemap(struct vma_area *vma_area, int fd)
 	 * from root that was saved in vma_area->aufs_rpath.
 	 */
 	if (vma_area->aufs_rpath) {
-		struct fd_link aufs_link;
-
 		__strlcpy(aufs_link.name, vma_area->aufs_rpath, sizeof(aufs_link.name));
 		aufs_link.len = strlen(aufs_link.name);
 		p.link = &aufs_link;
@@ -785,6 +784,8 @@ int dump_thread_core(int pid, CoreEntry *core, const struct parasite_dump_thread
 		tc->personality = ti->personality;
 		tc->has_personality = true;
 		pr_info("%d has personality 0x%x\n", pid, ti->personality);
+		tc->mce_kill_policy = ti->mce_kill_policy;
+		tc->has_mce_kill_policy = true;
 		tc->comm = xstrdup(ti->comm);
 		if (tc->comm == NULL)
 			return -1;

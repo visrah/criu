@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 
 #include "log.h"
 #include "util.h"
@@ -17,8 +18,11 @@
 #include "page.h"
 #include "pagemap.h"
 #include "cr_options.h"
+#include "creds.h"
+#include "image.h"
 #include "plugin.h"
 #include "hugetlb.h"
+#include "rst-malloc.h"
 
 int parse_statement(int i, char *line, char **configuration);
 void test_extmem(void);
@@ -30,6 +34,62 @@ cr_plugin_ctl_t cr_plugin_ctl;
 static int test_plugin_results[TEST_PLUGIN_HANDLERS];
 static unsigned int test_plugin_order[TEST_PLUGIN_HANDLERS];
 static unsigned int test_plugin_calls;
+
+static void test_copy_caps(void)
+{
+	u32 in[CR_CAP_SIZE] = { 0x80000003U, 1 };
+	u32 out[CR_CAP_SIZE];
+
+	copy_caps(out, in, 2, 32);
+	assert(out[0] == in[0] && out[1] == 1);
+	copy_caps(out, in, 1, 40);
+	assert(out[0] == in[0] && out[1] == 0);
+	copy_caps(out, in, 1, 31);
+	assert(out[0] == in[0] && out[1] == 0);
+	in[1] = ~0U;
+	copy_caps(out, in, 2, 63);
+	assert(out[0] == in[0] && out[1] == ~0U);
+	copy_caps(out, NULL, 0, 40);
+	assert(out[0] == 0 && out[1] == 0);
+}
+
+static void test_valid_ambient_caps(void)
+{
+	u32 ambient[] = { 1U << 31, 1 };
+	u32 permitted[] = { 1U << 31, 1 };
+	u32 inheritable[] = { 1U << 31, 1 };
+	CredsEntry ce = { .cap_amb = ambient, .cap_prm = permitted, .cap_inh = inheritable };
+
+	assert(valid_ambient_caps(&ce));
+	ce.n_cap_amb = ce.n_cap_prm = ce.n_cap_inh = 2;
+	assert(valid_ambient_caps(&ce));
+	permitted[0] = 0;
+	assert(!valid_ambient_caps(&ce));
+	permitted[0] = ambient[0];
+	inheritable[0] = 0;
+	assert(!valid_ambient_caps(&ce));
+	inheritable[0] = ambient[0];
+	inheritable[1] = 0;
+	assert(!valid_ambient_caps(&ce));
+	inheritable[1] = ambient[1];
+	ce.n_cap_prm = 1;
+	assert(!valid_ambient_caps(&ce));
+	ce.n_cap_prm = 2;
+	ce.n_cap_inh = 1;
+	assert(!valid_ambient_caps(&ce));
+	ce.n_cap_inh = 2;
+	permitted[1] = 0;
+	assert(!valid_ambient_caps(&ce));
+	permitted[1] = ambient[1];
+	ce.n_cap_prm = 0;
+	assert(!valid_ambient_caps(&ce));
+	ce.n_cap_prm = 2;
+	ce.n_cap_inh = 0;
+	assert(!valid_ambient_caps(&ce));
+	ce.n_cap_inh = 1;
+	ambient[1] = 0;
+	assert(valid_ambient_caps(&ce));
+}
 
 static int test_plugin_hook(unsigned int index, int id)
 {
@@ -688,6 +748,50 @@ static void test_vma_pagesize(void)
 	assert(vma_entry_pagesize(&vma) == 0);
 }
 
+#define SHMALLOC_MARK 0x5a5a5a5a
+
+/*
+ * Objects shmalloc()-ed before a fork are shared with the child, but the
+ * child must not allocate from the inherited chunk: its objects would take
+ * the addresses the parent hands out next.
+ */
+static void test_shmalloc_fork(void)
+{
+	struct {
+		int seen;
+		int *addr;
+	} *before;
+	int *mine, status, i;
+	pid_t pid;
+
+	before = shmalloc(sizeof(*before));
+	assert(before);
+	memset(before, 0, sizeof(*before));
+
+	for (i = 0; i < 2; i++) {
+		pid = fork();
+		assert(pid >= 0);
+		if (pid == 0) {
+			int *p = shmalloc(sizeof(*p));
+
+			if (!p || *p == SHMALLOC_MARK)
+				_exit(1);
+			*p = SHMALLOC_MARK;
+			before->seen++;
+			before->addr = p;
+			_exit(0);
+		}
+		assert(waitpid(pid, &status, 0) == pid);
+		assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	}
+	assert(before->seen == 2);
+
+	mine = shmalloc(sizeof(*mine));
+	assert(mine);
+	assert(mine != before->addr);
+	assert(*mine != SHMALLOC_MARK);
+}
+
 int main(int argc, char *argv[], char *envp[])
 {
 	char **configuration;
@@ -696,6 +800,8 @@ int main(int argc, char *argv[], char *envp[])
 	configuration = malloc(10 * sizeof(char *));
 	log_init(NULL);
 
+	test_copy_caps();
+	test_valid_ambient_caps();
 	test_bfd();
 	test_bwrite();
 	test_pagemap_offset_alignment();
@@ -703,6 +809,7 @@ int main(int argc, char *argv[], char *envp[])
 	test_plugin_options();
 	test_extmem();
 	test_vma_pagesize();
+	test_shmalloc_fork();
 
 	i = parse_statement(0, "", configuration);
 	assert(i == 0);

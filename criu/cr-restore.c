@@ -34,6 +34,7 @@
 
 #include "clone-noasan.h"
 #include "cr_options.h"
+#include "creds.h"
 #include "servicefd.h"
 #include "image.h"
 #include "img-streamer.h"
@@ -2778,6 +2779,8 @@ static int prepare_mm(pid_t pid, struct task_restore_args *args)
 {
 	int exe_fd, i, ret = -1;
 	MmEntry *mm = rsti(current)->mm;
+	struct file_desc *exe_file;
+	u32 exe_flags = O_RDONLY;
 
 	args->mm = *mm;
 	args->mm.n_mm_saved_auxv = 0;
@@ -2793,7 +2796,19 @@ static int prepare_mm(pid_t pid, struct task_restore_args *args)
 		args->mm_saved_auxv[i] = (auxv_t)mm->mm_saved_auxv[i];
 	}
 
-	exe_fd = open_reg_by_id(mm->exe_file_id);
+	exe_file = find_file_desc_raw(FD_TYPES__REG, mm->exe_file_id);
+	if (!exe_file) {
+		pr_err("Can't find regfile for exe link %#x\n", mm->exe_file_id);
+		goto out;
+	}
+
+	/*
+	 * The exe link shares its regfile entry with any descriptor the task
+	 * has open on the same file, and so its open flags. PR_SET_MM_MAP
+	 * does not accept an O_PATH descriptor, so open the file read-only
+	 * here whatever flags that descriptor had.
+	 */
+	exe_fd = open_path(exe_file, do_open_reg_noseek_flags, &exe_flags);
 	if (exe_fd < 0)
 		goto out;
 
@@ -3207,30 +3222,15 @@ static bool groups_match(gid_t *groups, int n_groups)
 	return ret;
 }
 
-static void copy_caps(u32 *out_caps, u32 *in_caps, int n_words)
-{
-	int i, cap_end;
-
-	for (i = kdat.last_cap + 1; i < 32 * n_words; ++i) {
-		if (~in_caps[i / 32] & (1 << (i % 32)))
-			continue;
-
-		pr_warn("Dropping unsupported capability %d > %d)\n", i, kdat.last_cap);
-		/* extra caps will be cleared below */
-	}
-
-	n_words = min(n_words, (kdat.last_cap + 31) / 32);
-	cap_end = (kdat.last_cap & 31) + 1;
-	memcpy(out_caps, in_caps, sizeof(*out_caps) * n_words);
-	if ((cap_end & 31) && n_words)
-		out_caps[n_words - 1] &= (1 << cap_end) - 1;
-	memset(out_caps + n_words, 0, sizeof(*out_caps) * (CR_CAP_SIZE - n_words));
-}
-
 static struct thread_creds_args *rst_prep_creds_args(CredsEntry *ce, unsigned long *prev_pos)
 {
 	unsigned long this_pos;
 	struct thread_creds_args *args;
+
+	if (!valid_ambient_caps(ce)) {
+		pr_err("Ambient capabilities must be both permitted and inheritable\n");
+		return ERR_PTR(-EINVAL);
+	}
 
 	this_pos = rst_mem_align_cpos(RM_PRIVATE);
 
@@ -3320,11 +3320,11 @@ static struct thread_creds_args *rst_prep_creds_args(CredsEntry *ce, unsigned lo
 	args->creds.groups = NULL;
 	args->creds.lsm_profile = NULL;
 
-	copy_caps(args->cap_inh, ce->cap_inh, ce->n_cap_inh);
-	copy_caps(args->cap_eff, ce->cap_eff, ce->n_cap_eff);
-	copy_caps(args->cap_prm, ce->cap_prm, ce->n_cap_prm);
-	copy_caps(args->cap_bnd, ce->cap_bnd, ce->n_cap_bnd);
-	copy_caps(args->cap_amb, ce->cap_amb, ce->n_cap_amb);
+	copy_caps(args->cap_inh, ce->cap_inh, ce->n_cap_inh, kdat.last_cap);
+	copy_caps(args->cap_eff, ce->cap_eff, ce->n_cap_eff, kdat.last_cap);
+	copy_caps(args->cap_prm, ce->cap_prm, ce->n_cap_prm, kdat.last_cap);
+	copy_caps(args->cap_bnd, ce->cap_bnd, ce->n_cap_bnd, kdat.last_cap);
+	copy_caps(args->cap_amb, ce->cap_amb, ce->n_cap_amb, kdat.last_cap);
 
 	if (ce->n_groups && !groups_match(ce->groups, ce->n_groups)) {
 		unsigned int *groups;
@@ -3481,7 +3481,7 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 		__restore_switch_stage(CR_STATE_RESTORE);
 	} else {
 		if (restore_finish_stage(task_entries, CR_STATE_PRE_RESTORER) < 0)
-			goto err;
+			goto err_nv;
 	}
 
 	/*
@@ -3754,6 +3754,11 @@ static int sigreturn_restore(pid_t pid, struct task_restore_args *task_args, uns
 			thread_args[i].has_personality = true;
 			thread_args[i].personality = tcore->thread_core->personality;
 			nr_has_personality++;
+		}
+
+		if (tcore->thread_core->has_mce_kill_policy) {
+			thread_args[i].has_mce_kill_policy = true;
+			thread_args[i].mce_kill_policy = tcore->thread_core->mce_kill_policy;
 		}
 
 		ret = prep_sched_info(&thread_args[i].sp, tcore->thread_core);

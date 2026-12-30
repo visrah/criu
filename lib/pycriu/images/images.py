@@ -169,9 +169,9 @@ class entry_handler:
         Same as dump(), but doesn't take file-like object and just
         returns a string.
         """
-        f = io.BytesIO('')
+        f = io.BytesIO(b'')
         self.dump(entries, f)
-        return f.read()
+        return f.getvalue()
 
     def count(self, f):
         """
@@ -230,9 +230,9 @@ class pagemap_handler:
             pbuff = pb.pagemap_entry()
 
     def dumps(self, entries):
-        f = io.BytesIO('')
+        f = io.BytesIO(b'')
         self.dump(entries, f)
-        return f.read()
+        return f.getvalue()
 
     def count(self, f):
         return entry_handler(None).count(f) - 1
@@ -299,9 +299,9 @@ class ghost_file_handler:
             write_base64_data(f, item['extra'])
 
     def dumps(self, entries):
-        f = io.BytesIO('')
+        f = io.BytesIO(b'')
         self.dump(entries, f)
-        return f.read()
+        return f.getvalue()
 
 
 # In following extra handlers we use base64 encoding
@@ -371,12 +371,13 @@ class bpfmap_data_extra_handler:
         return base64.encodebytes(data).decode('utf-8')
 
     def dump(self, extra, f, pload):
-        data = base64.decodebytes(extra)
+        data = decode_base64_data(extra)
         f.write(data)
 
     def skip(self, f, pload):
-        f.seek(pload.bytes, os.SEEK_CUR)
-        return pload.bytes
+        size = pload.keys_bytes + pload.values_bytes
+        f.seek(size, os.SEEK_CUR)
+        return size
 
 
 class ipc_sem_set_handler:
@@ -472,7 +473,7 @@ class ipc_shm_handler:
     def dump(self, extra, f, pbuff):
         entry = pb2dict.pb2dict(pbuff)
         size = entry['size']
-        data = base64.decodebytes(extra)
+        data = decode_base64_data(extra)
         rounded = round_up(size, sizeof_u32)
         f.write(data[:size])
         f.write(b'\0' * (rounded - size))
